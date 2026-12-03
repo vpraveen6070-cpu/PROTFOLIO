@@ -40,24 +40,29 @@ function triggerGlobalReRender() {
   if (typeof renderUploadedResume === 'function') renderUploadedResume();
   if (typeof window.renderAdminCerts === 'function') window.renderAdminCerts();
   if (typeof window.renderAdminProjects === 'function') window.renderAdminProjects();
+  if (typeof window.renderAdminResume === 'function') window.renderAdminResume();
   if (typeof window.renderAdminMessages === 'function') window.renderAdminMessages();
   if (typeof window.updateStats === 'function') window.updateStats();
 }
 
 function dispatchStorageChange(key) {
+  let dispatched = false;
   try {
     window.dispatchEvent(new CustomEvent('portfolioDataChanged', { detail: { key } }));
+    dispatched = true;
   } catch (e) {}
   if (syncChannel) {
     try {
       syncChannel.postMessage({ key, timestamp: Date.now() });
     } catch (e) {}
   }
-  triggerGlobalReRender();
+  if (!dispatched) {
+    triggerGlobalReRender();
+  }
 }
 
 window.addEventListener('storage', (e) => {
-  if (!e.key || ['portfolio-certs', 'portfolio-projects', 'portfolio-videos', 'portfolio-messages', 'portfolio-resume'].includes(e.key)) {
+  if (!e.key || ['portfolio-certs', 'portfolio-projects', 'portfolio-videos', 'portfolio-messages', 'portfolio-resume', 'portfolio-resume-deleted'].includes(e.key)) {
     triggerGlobalReRender();
   }
 });
@@ -320,18 +325,10 @@ const Storage = {
   },
 
   removeResume: async () => {
-    localStorage.removeItem('portfolio-resume');
-    localStorage.setItem('portfolio-resume-deleted', 'true');
-    await IDB.remove('portfolio-resume');
-    if (db) {
-      try {
-        await db.collection('portfolio-resume').doc('current-resume').delete();
-        console.log("Deleted resume from Firestore 🔥");
-      } catch (err) {
-        console.warn("Firestore delete resume error:", err);
-      }
-    }
-    dispatchStorageChange('portfolio-resume');
+    localStorage.setItem(RESUME_DELETED_KEY, String(Date.now()));
+    await clearResumeLocally();
+    await deleteResumeFromFirestore();
+    dispatchStorageChange(RESUME_KEY);
   },
 
   clear: async (key) => {
@@ -361,30 +358,29 @@ const Storage = {
     for (const key of keys) {
       await clearAllDeletedIds(key);
       await IDB.remove(key);
-      try { localStorage.setItem(key, JSON.stringify([])); } catch (e) {}
-      if (db) {
-        try {
-          if (key === 'portfolio-resume') {
-            await db.collection('portfolio-resume').doc('current-resume').delete();
-          } else {
+      if (key === RESUME_KEY) {
+        await deleteResumeFromFirestore();
+      } else {
+        try { localStorage.setItem(key, JSON.stringify([])); } catch (e) {}
+        if (db) {
+          try {
             const snapshot = await db.collection(key).get();
             if (!snapshot.empty) {
               const batch = db.batch();
               snapshot.docs.forEach(doc => batch.delete(doc.ref));
               await batch.commit();
             }
+            console.log(`Cleared ${key} from Firestore 🔥`);
+          } catch (err) {
+            console.warn(`Firestore clear error for ${key}:`, err);
           }
-          console.log(`Cleared ${key} from Firestore 🔥`);
-        } catch (err) {
-          console.warn(`Firestore clear error for ${key}:`, err);
         }
       }
     }
     localStorage.setItem('portfolio-certs-init', 'true');
     localStorage.setItem('portfolio-projects-init', 'true');
-    localStorage.setItem('portfolio-resume-deleted', 'true');
-    localStorage.removeItem('portfolio-resume');
-    await IDB.remove('portfolio-resume');
+    localStorage.setItem(RESUME_DELETED_KEY, String(Date.now()));
+    await clearResumeLocally();
     keys.forEach(k => dispatchStorageChange(k));
   }
 };
@@ -560,29 +556,241 @@ async function handleCertUpload(files, category = 'General') {
 }
 
 // =============================================
-// RESUME UPLOAD
+// RESUME STORAGE & UPLOAD HELPERS
 // =============================================
-async function handleResumeUpload(file) {
-  if (!file) return null;
-  const dataURL = await readFileAsDataURL(file);
-  const resume = {
-    id: 'current-resume',
-    name: file.name,
-    file: dataURL,
-    type: file.type,
-    date: new Date().toISOString()
-  };
-  localStorage.setItem('portfolio-resume', JSON.stringify(resume));
-  dispatchStorageChange('portfolio-resume');
-  if (db) {
+const RESUME_KEY = 'portfolio-resume';
+const RESUME_DELETED_KEY = 'portfolio-resume-deleted';
+const FIRESTORE_RESUME_DOC = 'current-resume';
+const FIRESTORE_CHUNK_SIZE = 700000;
+
+function getResumeTimestamp(resume) {
+  if (!resume) return 0;
+  if (typeof resume.uploadedAt === 'number' && !Number.isNaN(resume.uploadedAt)) {
+    return resume.uploadedAt;
+  }
+  const parsed = resume.date ? Date.parse(resume.date) : NaN;
+  return Number.isNaN(parsed) ? 0 : parsed;
+}
+
+function isResumeBlockedByTombstone(resume) {
+  const flag = localStorage.getItem(RESUME_DELETED_KEY);
+  if (!flag) return false;
+  if (flag === 'true') return true;
+  const deletedAt = Number(flag);
+  if (!Number.isFinite(deletedAt)) return true;
+  if (!resume) return true;
+  // Ignore stale deletion tombstones if the resume was uploaded strictly afterward.
+  if (getResumeTimestamp(resume) > deletedAt) {
+    localStorage.removeItem(RESUME_DELETED_KEY);
+    return false;
+  }
+  return true;
+}
+
+async function saveResumeLocally(resume) {
+  if (!resume || !resume.file) return;
+  await IDB.set(RESUME_KEY, resume);
+  try {
+    localStorage.setItem(RESUME_KEY, JSON.stringify(resume));
+  } catch (quotaErr) {
+    console.warn('localStorage full for resume, stored in IndexedDB ✓');
+    try { localStorage.removeItem(RESUME_KEY); } catch (e) {}
+  }
+}
+
+async function clearResumeLocally() {
+  try { localStorage.removeItem(RESUME_KEY); } catch (e) {}
+  await IDB.remove(RESUME_KEY);
+}
+
+async function getLocalResume() {
+  let idbResume = await IDB.get(RESUME_KEY);
+  if (!idbResume || !idbResume.file) idbResume = null;
+
+  let lsResume = null;
+  try {
+    const raw = localStorage.getItem(RESUME_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && parsed.file) lsResume = parsed;
+    }
+  } catch (e) {
+    lsResume = null;
+  }
+
+  let best = null;
+  if (idbResume && lsResume) {
+    best = getResumeTimestamp(lsResume) > getResumeTimestamp(idbResume) ? lsResume : idbResume;
+  } else {
+    best = idbResume || lsResume;
+  }
+
+  if (!best || isResumeBlockedByTombstone(best)) return null;
+  return best;
+}
+
+async function deleteResumeFromFirestore() {
+  if (!db) return;
+  try {
+    const snapshot = await db.collection(RESUME_KEY).get();
+    if (!snapshot.empty) {
+      const batch = db.batch();
+      snapshot.docs.forEach(doc => batch.delete(doc.ref));
+      await batch.commit();
+    }
+    console.log("Deleted resume from Firestore 🔥");
+  } catch (err) {
     try {
-      await db.collection('portfolio-resume').doc('current-resume').set(resume);
-      console.log("Resume uploaded to Firestore 🔥");
-    } catch (err) {
-      console.warn("Firestore resume upload error:", err);
+      await db.collection(RESUME_KEY).doc(FIRESTORE_RESUME_DOC).delete();
+      console.log("Deleted resume from Firestore 🔥");
+    } catch (innerErr) {
+      console.warn("Firestore delete resume error:", innerErr);
     }
   }
-  await renderUploadedResume();
+}
+
+async function saveResumeToFirestore(resume) {
+  if (!db || !resume || !resume.file) return false;
+  try {
+    const existing = await db.collection(RESUME_KEY).get().catch(() => null);
+    if (existing && !existing.empty) {
+      const chunkDocs = existing.docs.filter(d => d.id !== FIRESTORE_RESUME_DOC);
+      if (chunkDocs.length > 0) {
+        const batch = db.batch();
+        chunkDocs.forEach(d => batch.delete(d.ref));
+        await batch.commit();
+      }
+    }
+
+    if (resume.file.length <= FIRESTORE_CHUNK_SIZE) {
+      const payload = { ...resume, chunked: false, chunkCount: 0, syncedToCloud: true };
+      await db.collection(RESUME_KEY).doc(FIRESTORE_RESUME_DOC).set(payload);
+    } else {
+      const uploadId = resume.uploadedAt || Date.now();
+      const totalChunks = Math.ceil(resume.file.length / FIRESTORE_CHUNK_SIZE);
+      for (let i = 0; i < totalChunks; i++) {
+        const slice = resume.file.slice(i * FIRESTORE_CHUNK_SIZE, (i + 1) * FIRESTORE_CHUNK_SIZE);
+        await db.collection(RESUME_KEY).doc(`${FIRESTORE_RESUME_DOC}-chunk-${i}`).set({
+          uploadId,
+          index: i,
+          data: slice
+        });
+      }
+      await db.collection(RESUME_KEY).doc(FIRESTORE_RESUME_DOC).set({
+        id: FIRESTORE_RESUME_DOC,
+        name: resume.name,
+        type: resume.type,
+        date: resume.date,
+        uploadedAt: uploadId,
+        chunked: true,
+        chunkCount: totalChunks,
+        uploadId,
+        file: '',
+        syncedToCloud: true
+      });
+    }
+    console.log("Resume uploaded to Firestore 🔥");
+    return true;
+  } catch (err) {
+    console.warn("Firestore resume upload error:", err);
+    return false;
+  }
+}
+
+async function reassembleResumeDoc(docData) {
+  if (!docData) return null;
+  if (!docData.chunked) {
+    return docData.file ? { ...docData, syncedToCloud: true } : null;
+  }
+  const count = Number(docData.chunkCount) || 0;
+  if (count <= 0) return null;
+  const chunkRefs = Array.from({ length: count }, (_, i) =>
+    db.collection(RESUME_KEY).doc(`${FIRESTORE_RESUME_DOC}-chunk-${i}`).get()
+  );
+  const chunkSnaps = await Promise.all(chunkRefs);
+  let assembled = '';
+  for (let i = 0; i < chunkSnaps.length; i++) {
+    const snap = chunkSnaps[i];
+    if (!snap.exists) return null;
+    const cdata = snap.data();
+    if (docData.uploadId && cdata.uploadId !== docData.uploadId) return null;
+    assembled += cdata.data || '';
+  }
+  if (!assembled) return null;
+  return { ...docData, file: assembled, chunked: false, syncedToCloud: true };
+}
+
+async function getResume({ fetchCloud = true } = {}) {
+  const localResume = await getLocalResume();
+
+  if (db && fetchCloud) {
+    try {
+      const doc = await db.collection(RESUME_KEY).doc(FIRESTORE_RESUME_DOC).get();
+      if (doc.exists) {
+        const cloudResume = await reassembleResumeDoc(doc.data());
+        if (cloudResume) {
+          if (isResumeBlockedByTombstone(cloudResume)) {
+            await deleteResumeFromFirestore();
+            return null;
+          }
+          const cloudTime = getResumeTimestamp(cloudResume);
+          const localTime = getResumeTimestamp(localResume);
+          const isSameSynced = localResume
+            && localResume.syncedToCloud === true
+            && cloudTime === localTime
+            && localResume.name === cloudResume.name
+            && localResume.file === cloudResume.file;
+          if (isSameSynced) {
+            return localResume;
+          }
+          if (!localResume || cloudTime > localTime || (cloudTime === localTime && localResume.syncedToCloud !== false)) {
+            await saveResumeLocally(cloudResume);
+            return cloudResume;
+          }
+        }
+      } else if (localResume && localResume.syncedToCloud !== false) {
+        await clearResumeLocally();
+        return null;
+      }
+    } catch (e) {
+      console.warn("Error fetching resume from Firestore:", e);
+    }
+  }
+
+  return localResume;
+}
+
+async function handleResumeUpload(file) {
+  if (!file || file.size === 0) return null;
+  const dataURL = await readFileAsDataURL(file);
+  const commaIdx = typeof dataURL === 'string' ? dataURL.indexOf(',') : -1;
+  if (!dataURL || commaIdx === -1 || commaIdx === dataURL.length - 1) return null;
+
+  const now = Date.now();
+  const resume = {
+    id: FIRESTORE_RESUME_DOC,
+    name: file.name,
+    file: dataURL,
+    type: file.type || (file.name.toLowerCase().endsWith('.pdf') ? 'application/pdf' : 'application/octet-stream'),
+    date: new Date(now).toISOString(),
+    uploadedAt: now,
+    syncedToCloud: false
+  };
+
+  // Clear delete tombstone before persisting so listeners and UI treat the replacement as active.
+  localStorage.removeItem(RESUME_DELETED_KEY);
+  await saveResumeLocally(resume);
+
+  if (db) {
+    const synced = await saveResumeToFirestore(resume);
+    if (synced) {
+      resume.syncedToCloud = true;
+      await saveResumeLocally(resume);
+    }
+  }
+
+  dispatchStorageChange(RESUME_KEY);
+  await renderUploadedResume(resume);
   return resume;
 }
 
@@ -763,8 +971,9 @@ async function renderUploadedCerts() {
 function certDataURLtoBlob(dataurl) {
   try {
     const arr = dataurl.split(',');
+    if (arr.length < 2) return null;
     const mimeMatch = arr[0].match(/:(.*?);/);
-    const mime = mimeMatch ? mimeMatch[1] : 'application/pdf';
+    const mime = (mimeMatch && mimeMatch[1]) ? mimeMatch[1] : 'application/pdf';
     const bstr = atob(arr[1]);
     let n = bstr.length;
     const u8arr = new Uint8Array(n);
@@ -851,46 +1060,27 @@ async function renderUploadedVideos() {
 // =============================================
 // RENDER UPLOADED RESUME
 // =============================================
-async function renderUploadedResume() {
-  let resume = null;
-  const isDeleted = localStorage.getItem('portfolio-resume-deleted') === 'true';
-
-  if (!isDeleted) {
-    if (db) {
-      try {
-        const doc = await db.collection('portfolio-resume').doc('current-resume').get();
-        if (doc.exists) {
-          resume = doc.data();
-          localStorage.setItem('portfolio-resume', JSON.stringify(resume));
-          await IDB.set('portfolio-resume', resume);
-        }
-      } catch (e) {
-        console.warn("Error fetching resume from Firestore:", e);
-      }
-    }
-
-    if (!resume) {
-      resume = await IDB.get('portfolio-resume');
-    }
-
-    if (!resume) {
-      const resumeData = localStorage.getItem('portfolio-resume');
-      if (resumeData) {
-        try { resume = JSON.parse(resumeData); } catch (e) {}
-      }
-    }
-  }
-
+function applyResumeToDownloadLinks(resume) {
   try {
     const links = document.querySelectorAll('.resume-download-link');
-    if (resume && resume.file && !isDeleted) {
-      links.forEach(link => {
-        link.href = resume.file;
+    links.forEach(link => {
+      if (link._resumeBlobUrl) {
+        URL.revokeObjectURL(link._resumeBlobUrl);
+        link._resumeBlobUrl = null;
+      }
+      if (resume && resume.file) {
+        let href = resume.file;
+        if (typeof href === 'string' && href.startsWith('data:')) {
+          const blob = certDataURLtoBlob(href);
+          if (blob) {
+            href = URL.createObjectURL(blob);
+            link._resumeBlobUrl = href;
+          }
+        }
+        link.href = href;
         link.setAttribute('download', resume.name || 'resume.pdf');
         link.onclick = null;
-      });
-    } else {
-      links.forEach(link => {
+      } else {
         link.href = 'javascript:void(0)';
         link.removeAttribute('download');
         link.onclick = (e) => {
@@ -901,10 +1091,32 @@ async function renderUploadedResume() {
             alert('No resume uploaded yet. Please upload a resume from the Admin Dashboard.');
           }
         };
-      });
-    }
+      }
+    });
   } catch (e) {
     console.error("Error rendering resume:", e);
+  }
+}
+
+async function renderUploadedResume(preloadedResume = null) {
+  if (preloadedResume && preloadedResume.file) {
+    applyResumeToDownloadLinks(preloadedResume);
+    return;
+  }
+
+  const localResume = await getLocalResume();
+  applyResumeToDownloadLinks(localResume);
+
+  const resolvedResume = await getResume({ fetchCloud: true });
+  const changed = (!localResume && resolvedResume)
+    || (localResume && !resolvedResume)
+    || (localResume && resolvedResume && (
+      getResumeTimestamp(localResume) !== getResumeTimestamp(resolvedResume)
+      || localResume.name !== resolvedResume.name
+      || localResume.file !== resolvedResume.file
+    ));
+  if (changed) {
+    applyResumeToDownloadLinks(resolvedResume);
   }
 }
 
@@ -1094,28 +1306,39 @@ function initFirestoreListeners() {
   });
 
   try {
-    db.collection('portfolio-resume').doc('current-resume').onSnapshot(async doc => {
+    db.collection(RESUME_KEY).doc(FIRESTORE_RESUME_DOC).onSnapshot(async doc => {
       if (doc.exists) {
-        if (localStorage.getItem('portfolio-resume-deleted') === 'true') {
-          db.collection('portfolio-resume').doc('current-resume').delete().catch(() => {});
+        const cloudResume = await reassembleResumeDoc(doc.data());
+        if (!cloudResume) return;
+        if (isResumeBlockedByTombstone(cloudResume)) {
+          deleteResumeFromFirestore().catch(() => {});
           return;
         }
-        const resume = doc.data();
-        const currentLocal = localStorage.getItem('portfolio-resume');
-        const newJson = JSON.stringify(resume);
-        if (currentLocal !== newJson) {
-          localStorage.setItem('portfolio-resume', newJson);
-          await IDB.set('portfolio-resume', resume);
-          renderUploadedResume();
-          if (typeof window.renderAdminResume === 'function') window.renderAdminResume();
-          if (typeof window.updateStats === 'function') window.updateStats();
+        const localResume = await getLocalResume();
+        const cloudTime = getResumeTimestamp(cloudResume);
+        const localTime = getResumeTimestamp(localResume);
+        if (localResume && localTime > cloudTime) {
+          return;
+        }
+        const isSame = localResume
+          && localResume.name === cloudResume.name
+          && localTime === cloudTime
+          && localResume.file === cloudResume.file;
+        if (!isSame) {
+          await saveResumeLocally(cloudResume);
+          applyResumeToDownloadLinks(cloudResume);
+          if (typeof window.renderAdminResume === 'function') await window.renderAdminResume();
+          if (typeof window.updateStats === 'function') await window.updateStats();
         }
       } else {
-        localStorage.removeItem('portfolio-resume');
-        await IDB.remove('portfolio-resume');
-        renderUploadedResume();
-        if (typeof window.renderAdminResume === 'function') window.renderAdminResume();
-        if (typeof window.updateStats === 'function') window.updateStats();
+        const localResume = await getLocalResume();
+        if (localResume && localResume.syncedToCloud === false) {
+          return;
+        }
+        await clearResumeLocally();
+        applyResumeToDownloadLinks(null);
+        if (typeof window.renderAdminResume === 'function') await window.renderAdminResume();
+        if (typeof window.updateStats === 'function') await window.updateStats();
       }
     });
   } catch (e) {}
@@ -1133,14 +1356,12 @@ async function syncAllToCloud() {
         }
       }
     }
-    const isDeleted = localStorage.getItem('portfolio-resume-deleted') === 'true';
-    if (!isDeleted) {
-      const resumeData = localStorage.getItem('portfolio-resume');
-      if (resumeData) {
-        const resume = JSON.parse(resumeData);
-        if (resume && resume.id) {
-          await db.collection('portfolio-resume').doc('current-resume').set(resume);
-        }
+    const localResume = await getLocalResume();
+    if (localResume && localResume.file) {
+      const synced = await saveResumeToFirestore(localResume);
+      if (synced) {
+        localResume.syncedToCloud = true;
+        await saveResumeLocally(localResume);
       }
     }
     return true;
@@ -1166,7 +1387,7 @@ window.triggerGlobalReRender = triggerGlobalReRender;
 
 // Export for admin
 window.PortfolioUpload = {
-  addCertificate, handleCertUpload, handleResumeUpload, addVideoEmbed,
+  addCertificate, handleCertUpload, handleResumeUpload, getResume, addVideoEmbed,
   renderUploadedCerts, renderUploadedVideos, renderUploadedResume,
   renderProjects, getProjects, DEFAULT_PROJECTS,
   getCerts, DEFAULT_CERTS, compressImage, dispatchStorageChange, triggerGlobalReRender,

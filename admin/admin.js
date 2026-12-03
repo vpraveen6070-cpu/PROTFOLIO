@@ -134,12 +134,13 @@ async function updateStats() {
   const projCountEl = document.getElementById('project-count');
   if (projCountEl) projCountEl.textContent = (projects && projects.length) || 0;
 
-  const isDeleted = localStorage.getItem('portfolio-resume-deleted') === 'true';
-  const resume = isDeleted ? null : localStorage.getItem('portfolio-resume');
+  const resume = window.PortfolioUpload.getResume
+    ? await window.PortfolioUpload.getResume()
+    : null;
   const resumeStat = document.getElementById('resume-status-text');
   if (resumeStat) {
-    resumeStat.textContent = resume ? 'ON' : 'OFF';
-    resumeStat.style.color = resume ? 'var(--accent-1)' : '#ef4444';
+    resumeStat.textContent = (resume && resume.file) ? 'ON' : 'OFF';
+    resumeStat.style.color = (resume && resume.file) ? 'var(--accent-1)' : '#ef4444';
   }
 
   const messages = await window.PortfolioUpload.Storage.get('portfolio-messages');
@@ -340,48 +341,56 @@ async function processCertFiles(files) {
 // =============================================
 // RESUME MANAGEMENT
 // =============================================
-function renderAdminResume() {
-  const isDeleted = localStorage.getItem('portfolio-resume-deleted') === 'true';
-  const resumeData = isDeleted ? null : localStorage.getItem('portfolio-resume');
+function escapeResumeHtml(str) {
+  return String(str || '').replace(/[&<>"']/g, ch => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  }[ch]));
+}
+
+async function renderAdminResume() {
   const container = document.getElementById('admin-resume-status');
   if (!container) return;
 
-  if (!resumeData) {
+  let resume = null;
+  if (window.PortfolioUpload && window.PortfolioUpload.getResume) {
+    resume = await window.PortfolioUpload.getResume();
+  } else {
+    const flag = localStorage.getItem('portfolio-resume-deleted');
+    const resumeData = flag ? null : localStorage.getItem('portfolio-resume');
+    if (resumeData) {
+      try { resume = JSON.parse(resumeData); } catch (e) { resume = null; }
+    }
+  }
+
+  if (!resume || !resume.file) {
     container.innerHTML = '<p style="color:var(--text-secondary);font-size:0.9rem;">No custom resume uploaded. Using default file.</p>';
     return;
   }
 
-  try {
-    const resume = JSON.parse(resumeData);
-    container.innerHTML = `
-      <div class="admin-item-card" style="display:flex;align-items:center;padding:1rem;gap:1.5rem;">
-        <div style="font-size:2rem;">📄</div>
-        <div style="flex:1;">
-          <div class="admin-item-name">${resume.name || 'Resume'}</div>
-          <div style="font-size:0.75rem;color:var(--text-secondary);">Uploaded on: ${resume.date ? new Date(resume.date).toLocaleDateString() : 'Recent'}</div>
-        </div>
-        <button class="btn-secondary" style="border-color:#ef4444;color:#ef4444;" onclick="deleteResume()">🗑 Delete</button>
+  const safeName = escapeResumeHtml(resume.name || 'Resume');
+  const uploadedDate = resume.date ? new Date(resume.date).toLocaleDateString() : 'Recent';
+  container.innerHTML = `
+    <div class="admin-item-card" style="display:flex;align-items:center;padding:1rem;gap:1.5rem;">
+      <div style="font-size:2rem;">📄</div>
+      <div style="flex:1;">
+        <div class="admin-item-name">${safeName}</div>
+        <div style="font-size:0.75rem;color:var(--text-secondary);">Uploaded on: ${uploadedDate}</div>
       </div>
-    `;
-  } catch (e) {
-    container.innerHTML = '<p style="color:var(--text-secondary);font-size:0.9rem;">No custom resume uploaded. Using default file.</p>';
-  }
+      <button class="btn-secondary" style="border-color:#ef4444;color:#ef4444;" onclick="deleteResume()">🗑 Delete</button>
+    </div>
+  `;
 }
+window.renderAdminResume = renderAdminResume;
 
 async function deleteResume() {
   if (confirm('Are you sure you want to delete the custom resume and revert to default?')) {
-    localStorage.removeItem('portfolio-resume');
-    localStorage.setItem('portfolio-resume-deleted', 'true');
     if (window.PortfolioUpload && window.PortfolioUpload.Storage && window.PortfolioUpload.Storage.removeResume) {
       await window.PortfolioUpload.Storage.removeResume();
-    } else if (window.PortfolioUpload && window.PortfolioUpload.db) {
-      try {
-        await window.PortfolioUpload.db.collection('portfolio-resume').doc('current-resume').delete();
-      } catch (e) {
-        console.warn("Firestore delete resume error:", e);
-      }
+    } else {
+      localStorage.removeItem('portfolio-resume');
+      localStorage.setItem('portfolio-resume-deleted', String(Date.now()));
     }
-    renderAdminResume();
+    await renderAdminResume();
     await updateStats();
     if (window.PortfolioUpload && window.PortfolioUpload.renderUploadedResume) {
       await window.PortfolioUpload.renderUploadedResume();
@@ -395,7 +404,14 @@ function setupResumeUpload() {
   const zone = document.getElementById('resume-drop-zone');
   const fileInput = document.getElementById('resume-file-input');
   if (!zone || !fileInput || !window.PortfolioUpload) return;
+  if (zone.dataset.bound === 'true') return;
+  zone.dataset.bound = 'true';
 
+  zone.addEventListener('click', (e) => {
+    if (!e.target.closest('button') && e.target !== fileInput) {
+      fileInput.click();
+    }
+  });
   zone.addEventListener('dragover', (e) => { e.preventDefault(); zone.classList.add('drag-over'); });
   zone.addEventListener('dragleave', () => zone.classList.remove('drag-over'));
   zone.addEventListener('drop', async (e) => {
@@ -415,13 +431,19 @@ function setupResumeUpload() {
 }
 
 async function processResumeFile(file) {
-  if (window.PortfolioUpload) {
+  if (!file || !window.PortfolioUpload) return;
+  try {
     const result = await window.PortfolioUpload.handleResumeUpload(file);
     if (result) {
-      renderAdminResume();
+      await renderAdminResume();
       await updateStats();
       showAdminToast('Resume uploaded successfully!');
+    } else {
+      showAdminToast('Failed to read resume file.', 'error');
     }
+  } catch (err) {
+    console.error('Resume upload error:', err);
+    showAdminToast('Failed to upload resume: ' + (err.message || 'Unknown error'), 'error');
   }
 }
 
@@ -588,6 +610,7 @@ async function confirmClearData() {
       }
 
       await renderAdminCerts();
+      await renderAdminResume();
       await renderAdminProjects();
       await renderAdminMessages();
       await updateStats();
@@ -621,7 +644,7 @@ function showAdminToast(message, type = 'success') {
 async function initAdmin() {
   await updateStats();
   await renderAdminCerts();
-  renderAdminResume();
+  await renderAdminResume();
   await renderAdminProjects();
   await renderAdminMessages();
   setupCertUpload();
